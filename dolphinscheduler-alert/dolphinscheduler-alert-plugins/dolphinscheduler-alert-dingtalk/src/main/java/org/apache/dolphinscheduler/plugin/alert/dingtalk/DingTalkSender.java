@@ -22,7 +22,7 @@ import org.apache.dolphinscheduler.alert.api.HttpServiceRetryStrategy;
 import org.apache.dolphinscheduler.common.utils.JSONUtils;
 
 import org.apache.commons.codec.binary.Base64;
-import org.apache.commons.codec.binary.StringUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.http.HttpEntity;
 import org.apache.http.HttpHost;
 import org.apache.http.auth.AuthScope;
@@ -41,9 +41,13 @@ import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -209,79 +213,96 @@ public final class DingTalkSender {
      * @param content content
      * @return msg
      */
-    private String generateMsgJson(String title, String content) {
-        if (org.apache.commons.lang3.StringUtils.isBlank(msgType)) {
+    String generateMsgJson(String title, String content) {
+        if (StringUtils.isBlank(msgType)) {
             msgType = DingTalkParamsConstants.DING_TALK_MSG_TYPE_TEXT;
         }
         Map<String, Object> items = new HashMap<>();
         items.put("msgtype", msgType);
-        Map<String, Object> text = new HashMap<>();
-        items.put(msgType, text);
-
-        if (DingTalkParamsConstants.DING_TALK_MSG_TYPE_MARKDOWN.equals(msgType)) {
-            generateMarkdownMsg(title, content, text);
-        } else {
-            generateTextMsg(title, content, text);
-        }
-
+        items.put(msgType, generateMsg(title, content,
+                DingTalkParamsConstants.DING_TALK_MSG_TYPE_MARKDOWN.equals(msgType)));
         setMsgAt(items);
         return JSONUtils.toJsonString(items);
-
     }
 
     /**
-     * generate text msg
+     * generate the fields of the message body: the rendered alert, followed by the keyword and the
+     * mentions
      *
      * @param title title
      * @param content content
-     * @param text text
+     * @param markdown whether the message is a markdown message
+     * @return the fields of the message body
      */
-    private void generateTextMsg(String title, String content, Map<String, Object> text) {
-        StringBuilder builder = new StringBuilder(title);
-        builder.append("\n");
-        builder.append(content);
-        if (org.apache.commons.lang3.StringUtils.isNotBlank(keyword)) {
-            builder.append(" ");
-            builder.append(keyword);
+    private Map<String, Object> generateMsg(String title, String content, boolean markdown) {
+        List<Map<String, Object>> rows = DingTalkMessageFormatter.parseContent(content);
+        DingTalkMessageFormatter.Outcome outcome = DingTalkMessageFormatter.resolveOutcome(title, rows);
+        String decoratedTitle = outcome.decorate(title);
+        StringBuilder builder = new StringBuilder();
+        if (markdown) {
+            // the title of a markdown message only shows up in the conversation preview, it has to
+            // be repeated at the top of the text
+            appendPart(builder, "**" + outcome.colorize(decoratedTitle) + "**");
+        } else {
+            // a text message has no title of its own, its content starts with the title
+            builder.append(decoratedTitle);
         }
-        byte[] byt = StringUtils.getBytesUtf8(builder.toString());
-        String txt = StringUtils.newStringUtf8(byt);
-        text.put("content", txt);
+        appendPart(builder, DingTalkMessageFormatter.formatContent(content, rows, markdown, outcome));
+        appendPart(builder, keyword);
+        appendPart(builder, generateMentions());
+
+        Map<String, Object> msg = new HashMap<>();
+        if (markdown) {
+            msg.put("title", decoratedTitle);
+            msg.put("text", builder.toString());
+        } else {
+            msg.put("content", builder.toString());
+        }
+        return msg;
     }
 
     /**
-     * generate markdown msg
+     * append a part of the message body after a blank line, which is the only line break a
+     * markdown message reliably renders
      *
-     * @param title title
-     * @param content content
-     * @param text text
+     * @param builder builder
+     * @param part part
      */
-    private void generateMarkdownMsg(String title, String content, Map<String, Object> text) {
-        StringBuilder builder = new StringBuilder(content);
-        if (org.apache.commons.lang3.StringUtils.isNotBlank(keyword)) {
-            builder.append(" ");
-            builder.append(keyword);
+    private static void appendPart(StringBuilder builder, String part) {
+        if (StringUtils.isBlank(part)) {
+            return;
         }
-        builder.append("\n\n");
-        if (org.apache.commons.lang3.StringUtils.isNotBlank(atMobiles)) {
-            Arrays.stream(atMobiles.split(",")).forEach(value -> {
-                builder.append("@");
-                builder.append(value);
-                builder.append(" ");
-            });
+        if (builder.length() > 0) {
+            builder.append("\n\n");
         }
-        if (org.apache.commons.lang3.StringUtils.isNotBlank(atDingtalkIds)) {
-            Arrays.stream(atDingtalkIds.split(",")).forEach(value -> {
-                builder.append("@");
-                builder.append(value);
-                builder.append(" ");
-            });
-        }
+        builder.append(part);
+    }
 
-        byte[] byt = StringUtils.getBytesUtf8(builder.toString());
-        String txt = StringUtils.newStringUtf8(byt);
-        text.put("title", title);
-        text.put("text", txt);
+    /**
+     * list the @mentions written in the message body, DingTalk only highlights the ones in it
+     *
+     * @return mentions
+     */
+    private String generateMentions() {
+        return Stream.concat(splitIds(atMobiles).stream(), splitIds(atDingtalkIds).stream())
+                .map(id -> "@" + id)
+                .collect(Collectors.joining(" "));
+    }
+
+    /**
+     * split a comma separated list, e.g. the mobiles to @
+     *
+     * @param ids ids
+     * @return ids
+     */
+    private static List<String> splitIds(String ids) {
+        if (StringUtils.isBlank(ids)) {
+            return Collections.emptyList();
+        }
+        return Arrays.stream(ids.split(","))
+                .map(String::trim)
+                .filter(StringUtils::isNotBlank)
+                .collect(Collectors.toList());
     }
 
     /**
@@ -292,16 +313,10 @@ public final class DingTalkSender {
     private void setMsgAt(Map<String, Object> items) {
         Map<String, Object> at = new HashMap<>();
 
-        String[] atMobileArray =
-                org.apache.commons.lang3.StringUtils.isNotBlank(atMobiles) ? atMobiles.split(",")
-                        : new String[0];
-        String[] atUserArray =
-                org.apache.commons.lang3.StringUtils.isNotBlank(atDingtalkIds) ? atDingtalkIds.split(",")
-                        : new String[0];
+        at.put("atMobiles", splitIds(atMobiles).toArray(new String[0]));
+        at.put("atDingtalkIds", splitIds(atDingtalkIds).toArray(new String[0]));
         boolean isAtAll = Objects.isNull(atAll) ? false : atAll;
 
-        at.put("atMobiles", atMobileArray);
-        at.put("atDingtalkIds", atUserArray);
         at.put("isAtAll", isAtAll);
 
         items.put("at", at);
